@@ -938,7 +938,7 @@ def build_vectors():
             'classification_vectors': edges, 'extraction_vectors': extraction,
             'extraction_notes': [
                 'Extraction vectors are transaction-shaped parser fixtures, not valid confirmed transactions: signatures are not valid and Taproot output keys do not commit to their control blocks.',
-                'Malformed-serialization and invalid-control-block vectors test defensive parsing beyond the specification.'],
+                'The truncated-push vector tests defensive parsing beyond the specification.'],
             'appendix_a_actions': {
                 'EXPOSED_AT_REST': 'MIGRATE',
                 'EXPOSED_ON_SPEND': 'SWEEP_WHEN_SPENDING',
@@ -1078,10 +1078,10 @@ def _run():
     backend = 'hashlib' if HAVE_HASHLIB_RIPEMD160 else 'pure Python'
     print('Vectors: %d script, %d history, %d classification, %d extraction' % tuple(counts))
     if document_available:
-        print('BIP 362 v0.8.0 document vectors: %d of %d match bip-0362.md' %
+        print('BIP 362 v0.8.1 document vectors: %d of %d match bip-0362.md' %
               (len(document_vectors), len(expected_document_vectors)))
     else:
-        print('BIP 362 v0.8.0 document vectors: %d of %d IDs checked, comparison skipped '
+        print('BIP 362 v0.8.1 document vectors: %d of %d IDs checked, comparison skipped '
               '(bip-0362.md absent)' % (len(document_vectors), len(expected_document_vectors)))
     print('Checks: %d passed; RIPEMD-160: %s' % (checks, backend))
     return 0

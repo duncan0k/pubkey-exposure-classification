@@ -1,6 +1,6 @@
 # Public Key Exposure Classification
 
-Reference implementation and test vectors for [BIP 362 version 0.8.0](bip-0362.md), which assigns
+Reference implementation and test vectors for [BIP 362 version 0.8.1](bip-0362.md), which assigns
 a Bitcoin output one of four exposure levels with respect to an adversary holding a
 cryptographically relevant quantum computer (CRQC). The draft was assigned BIP number 362 in
 [bitcoin/bips#2294](https://github.com/bitcoin/bips/pull/2294), but it is not a ratified
@@ -16,9 +16,9 @@ See [BIP 362](bip-0362.md) for the full rules.
 
 | Level | When | Action (Appendix A) |
 | --- | --- | --- |
-| `EXPOSED_AT_REST` | A recognized output contains a public key, or confirmed history establishes disclosure. | `MIGRATE` |
-| `EXPOSED_ON_SPEND` | A recognized hash-committed output has no disclosure after checking all confirmed transactions. | `SWEEP_WHEN_SPENDING` |
-| `NOT_EXPOSED` | The output type requires a post-quantum signature for every spend. No deployed type qualifies. | `NONE` |
+| `EXPOSED_AT_REST` | A P2PK, P2MS or P2TR output contains a public key, confirmed history discloses the output, or its P2PKH, P2WPKH, P2SH or P2WSH `scriptPubKey` has a confirmed spend. | `MIGRATE` |
+| `EXPOSED_ON_SPEND` | A recognized hash-committed output is not `EXPOSED_AT_REST` after checking all confirmed transactions. | `SWEEP_WHEN_SPENDING` |
+| `NOT_EXPOSED` | The output type requires a post-quantum signature for every spend. No type in BIP 362 qualifies. | `NONE` |
 | `UNDETERMINED` | The output type is unknown or the evidence establishes no other level. | `MIGRATE` |
 
 ## Usage
@@ -54,7 +54,9 @@ evidence = extract_evidence(tx, prevout_scripts, bip360_active=evaluated_block_b
 `extract_evidence` returns the evidence of that one transaction, with `own_spend_count` unset and
 `complete=False`. To classify against several transactions, build one `ChainEvidence` from the
 union of their `published_keys`, `revealed_scripts` and `revealed_leaves`, and set
-`own_spend_count`, `complete` and `bip360_active` yourself.
+`own_spend_count`, `complete` and `bip360_active` yourself. `classify` counts the keys in
+`revealed_scripts` and `revealed_leaves` as published, whether or not `published_keys` lists them;
+the vectors C73 to C75 rely on this.
 
 Supply only confirmed best-chain data through the evaluated block. Set `complete=True` only
 when the derived condition has been checked against every confirmed transaction through that
@@ -74,11 +76,9 @@ It only affects `p2mr_pre_activation`, returned alongside the level by `classify
 
 ## Conventions where BIP 362 leaves a choice open
 
-- A P2PK output with an invalid public key or a P2TR program with an invalid x-only key is `UNDETERMINED`.
 - Valid SEC keys count in script pushes, revealed script pushes and witness elements. Valid P2TR output keys and control-block internal keys count as x-only keys. In P2TR and P2MR script-path spends, every 32-byte leaf push or witness argument that is a valid x-coordinate counts as a published x-only key. The x-only scan skips the annex and can include data that was never used as a key.
-- Script decoding stops at the first incomplete instruction. A pushed item or witness element is decoded as a script only if it is a revealed script or leaf.
-- Bare multisig consists of a small-integer `m`, exactly `n` key pushes of 33 or 65 bytes each, a small-integer `n`, and `OP_CHECKMULTISIG`, with `0 <= m <= n <= 16`.
-- A recognized bare multisig output is `EXPOSED_AT_REST` with any valid public key, regardless of `m`, and `UNDETERMINED` with zero valid keys.
+- Script decoding continues past `OP_SUCCESSx` and stops at the first incomplete instruction. A pushed item or witness element is decoded as a script only if it is a revealed script or leaf.
+- P2PK consists of one key push of 33 or 65 bytes and `OP_CHECKSIG`. Bare multisig consists of a small-integer `m`, exactly `n` key pushes of 33 or 65 bytes each, a small-integer `n`, and `OP_CHECKMULTISIG`, with `0 <= m <= n <= 16`. Key pushes in both may use any push opcode (direct, `OP_PUSHDATA1`, `OP_PUSHDATA2` or `OP_PUSHDATA4`).
 
 ## Running the vectors
 
@@ -88,12 +88,13 @@ python3 exposure_classification.py
 
 Among its fixtures the runner checks the 24 vectors of the BIP document (11 script and 13
 history) and reports how many match `bip-0362.md`. [`test_vectors.json`](test_vectors.json)
-contains the vectors for other implementations.
+contains the vectors for other implementations. History rows 7 and 10 of the BIP are tagged on
+classifications of `E-y` and row 8 on `E-i`, whose transactions reveal the leaves those rows
+depend on; `H17`, `H14` and `H11` repeat these rows without a `bip` field.
 
 Extraction vectors are transaction-shaped parser fixtures: their signatures are not valid and
 their Taproot output keys do not commit to their control blocks. They are not valid confirmed
-transactions. Malformed-serialization and invalid-control-block vectors test defensive parsing
-beyond the specification.
+transactions. The truncated-push vector tests defensive parsing beyond the specification.
 
 ## License
 
