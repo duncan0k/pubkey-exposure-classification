@@ -773,6 +773,10 @@ def build_vectors():
     key_script = bytes.fromhex('02000075' + '61' * 28 + '51')
     edge('Revealed witness script is itself a public key', _p2pkh(key_script), rest,
          scripts=(key_script,))
+    edge('P2PK key pushed by OP_PUSHDATA2', b'\x4d\x21\x00' + k + b'\xac', rest)
+    edge('P2PK key pushed by OP_PUSHDATA4', b'\x4e\x21\x00\x00\x00' + k + b'\xac', rest)
+    edge('Multisig key pushed by OP_PUSHDATA4', b'\x51\x4e\x21\x00\x00\x00' + k + b'\x51\xae', rest)
+    edge('Multisig sixteen keys', b'\x51' + _push(k) * 16 + b'\x60\xae', rest)
     extraction = []
 
     def extraction_case(label, desc, prevout, script_sig, witness, keys=(), revealed=(), leaves=(),
