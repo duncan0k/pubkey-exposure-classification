@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Optional
 
 
+#: Release of this repository; also written to test_vectors.json.
+RELEASE = 'v0.9.0'
+
+
 class Level(str, Enum):
     EXPOSED_AT_REST = "EXPOSED_AT_REST"
     EXPOSED_ON_SPEND = "EXPOSED_ON_SPEND"
@@ -25,7 +29,7 @@ ACTION = {
     Level.EXPOSED_AT_REST: "MIGRATE",
     Level.EXPOSED_ON_SPEND: "SWEEP_WHEN_SPENDING",
     Level.NOT_EXPOSED: "NONE",
-    Level.UNDETERMINED: "MIGRATE",
+    Level.UNDETERMINED: "VERIFY",
 }
 
 
@@ -306,9 +310,39 @@ class RevealedLeaf:
         if not 0 <= self.version <= 254 or self.version & 1:
             raise ValueError('invalid leaf version')
         path = tuple(self.path)
+        if len(path) > 128:
+            raise ValueError('Merkle path exceeds 128 hashes')
         if any(len(h) != 32 for h in path):
             raise ValueError('invalid Merkle path hash')
         object.__setattr__(self, 'path', path)
+
+
+#: BIP 342 OP_SUCCESSx opcodes. A tapscript that decodes to one is valid unconditionally.
+_OP_SUCCESS = frozenset([80, 98, 137, 138, 141, 142] + list(range(126, 130)) +
+                        list(range(131, 135)) + list(range(149, 154)) +
+                        list(range(187, 255)))
+
+
+def _has_key_reference(script: bytes, key_hashes: set, *, leaf: bool = False) -> bool:
+    """Static test: a qualifying key or key-hash push, then a signature opcode.
+
+    For a leaf the caller also requires leaf version 0xc0.
+    """
+    sizes = (32,) if leaf else (33, 65)
+    sigops = (0xAC, 0xAD, 0xBA) if leaf else (0xAC, 0xAD, 0xAE, 0xAF)
+    ops = list(instructions(script))
+    if leaf and any(op in _OP_SUCCESS for op, _ in ops):
+        return False
+    seen_key = False
+    for op, data in ops:
+        if seen_key and op in sigops:
+            return True
+        if data is not None:
+            if (len(data) in sizes and key_x(data) is not None) or (
+                len(data) == 20 and data in key_hashes
+            ):
+                seen_key = True
+    return False
 
 
 def leaf_hashes(leaf):
@@ -327,8 +361,10 @@ class ChainEvidence:
     """Evidence from confirmed transactions up to one evaluated block.
 
     Match sets are snapshots computed once. Construct a new object to add evidence.
+    The *_matches sets hold the commitments of revealed scripts and leaves that have
+    a key reference; the *_revealed sets hold those of every revealed script and leaf.
     own_spend_count counts confirmed spends of the exact scriptPubKey.
-    complete means the derived condition was checked against all confirmed transactions.
+    complete means all applicable chain tests were checked through that block.
     """
     published_keys: tuple = ()
     revealed_scripts: tuple = ()
@@ -339,36 +375,58 @@ class ChainEvidence:
     p2sh_matches: frozenset = field(init=False, repr=False)
     p2wsh_matches: frozenset = field(init=False, repr=False)
     p2mr_matches: frozenset = field(init=False, repr=False)
+    p2sh_revealed: frozenset = field(init=False, repr=False)
+    p2wsh_revealed: frozenset = field(init=False, repr=False)
+    p2mr_revealed: frozenset = field(init=False, repr=False)
     key_hashes: frozenset = field(init=False, repr=False)
     wrapped_key_hashes: frozenset = field(init=False, repr=False)
 
     def __post_init__(self):
-        if self.own_spend_count is not None and self.own_spend_count < 0:
-            raise ValueError('negative own-spend count')
+        # A truthy non-bool such as the string 'false' must not be read as True.
+        if type(self.complete) is not bool or type(self.bip360_active) is not bool:
+            raise TypeError('complete and bip360_active must be bool')
+        if self.own_spend_count is not None:
+            if type(self.own_spend_count) is not int:
+                raise TypeError('own_spend_count must be an int or None')
+            if self.own_spend_count < 0:
+                raise ValueError('negative own-spend count')
         xs = {x for x in (key_x(k) for k in self.published_keys) if x is not None}
         scripts = frozenset(self.revealed_scripts)
         leaves = tuple(self.revealed_leaves)
         sh, wsh, mr, kh, wrapped = set(), set(), set(), set(), set()
+        sh_all, wsh_all, mr_all = set(), set(), set()
         for script in scripts:
             xs.update(_revealed_script_key_xs(script))
-            digest = hashlib.sha256(script).digest()
-            sh.update((hash160(script), hash160(b'\x00\x20' + digest)))
-            wsh.add(digest)
-        # Under Terminology, a required post-quantum signature is for the spend
-        # and uses a key the output commits to. Current consensus gives no leaf
-        # a way to require one, so every revealed leaf discloses its matches.
-        # A post-quantum check would require evaluating the exception per output.
         for leaf in leaves:
             xs.update(_revealed_script_key_xs(leaf.script, leaf=True))
-            mr.update(leaf_hashes(leaf))
         for x in xs:
             for encoding in key_encodings(x):
                 digest = hash160(encoding)
                 kh.add(digest)
                 wrapped.add(hash160(b'\x00\x14' + digest))
+        for script in scripts:
+            digest = hashlib.sha256(script).digest()
+            script_hashes = (hash160(script), hash160(b'\x00\x20' + digest))
+            sh_all.update(script_hashes)
+            wsh_all.add(digest)
+            if _has_key_reference(script, kh):
+                sh.update(script_hashes)
+                wsh.add(digest)
+        if leaves:
+            xonly_hashes = {hash160(x) for x in xs}
+            for leaf in leaves:
+                hashes = leaf_hashes(leaf)
+                mr_all.update(hashes)
+                # Only leaf version 0xc0 has script rules this test can read.
+                if leaf.version == 0xC0 and _has_key_reference(leaf.script, xonly_hashes,
+                                                               leaf=True):
+                    mr.update(hashes)
         for name, value in (('published_keys', frozenset(xs)), ('revealed_scripts', scripts),
                             ('revealed_leaves', leaves), ('p2sh_matches', frozenset(sh)),
                             ('p2wsh_matches', frozenset(wsh)), ('p2mr_matches', frozenset(mr)),
+                            ('p2sh_revealed', frozenset(sh_all)),
+                            ('p2wsh_revealed', frozenset(wsh_all)),
+                            ('p2mr_revealed', frozenset(mr_all)),
                             ('key_hashes', frozenset(kh)),
                             ('wrapped_key_hashes', frozenset(wrapped))):
             object.__setattr__(self, name, value)
@@ -385,7 +443,10 @@ def classify(script: bytes, evidence: Optional[ChainEvidence] = None) -> Level:
 
 
 def classify_output(script: bytes, evidence: Optional[ChainEvidence] = None) -> Classification:
-    """Return the level and flag P2MR evaluated at a block before BIP 360 activation."""
+    """Return the level, and whether a 5220{32} output was evaluated without P2MR rules.
+
+    The flag is a diagnostic of this implementation; such an output is UNDETERMINED.
+    """
     evidence = evidence if evidence is not None else ChainEvidence()
     t = recognize(script, evidence.bip360_active)
     return Classification(_classify(t, evidence), t.p2mr_pre_activation)
@@ -397,6 +458,9 @@ def _classify(t: ScriptType, evidence: ChainEvidence) -> Level:
     if t.name in ('P2PK', 'multisig', 'P2TR'):
         valid = any(key_x(k) is not None for k in t.keys)
         return Level.EXPOSED_AT_REST if valid else Level.UNDETERMINED
+    if t.p2mr_pre_activation:
+        # Without the P2MR consensus rules, 5220{32} is an unassigned witness program.
+        return Level.UNDETERMINED
     script_matches = {'P2SH': evidence.p2sh_matches,
                       'P2WSH': evidence.p2wsh_matches, 'P2MR': evidence.p2mr_matches}
     if t.commitment in script_matches.get(t.name, ()):
@@ -405,8 +469,13 @@ def _classify(t: ScriptType, evidence: ChainEvidence) -> Level:
         return Level.EXPOSED_AT_REST
     if t.name == 'P2SH' and t.commitment in evidence.wrapped_key_hashes:
         return Level.EXPOSED_AT_REST
-    if t.name != 'P2MR' and evidence.own_spend_count is not None and evidence.own_spend_count > 0:
+    if t.name in ('P2PKH', 'P2WPKH') and evidence.own_spend_count is not None and evidence.own_spend_count > 0:
         return Level.EXPOSED_AT_REST
+    revealed = {'P2SH': evidence.p2sh_revealed,
+                'P2WSH': evidence.p2wsh_revealed, 'P2MR': evidence.p2mr_revealed}
+    if t.commitment in revealed.get(t.name, ()):
+        # Matched only by a revealed script or leaf without a key reference.
+        return Level.UNDETERMINED
     return Level.EXPOSED_ON_SPEND if evidence.complete else Level.UNDETERMINED
 
 
@@ -511,6 +580,8 @@ def extract_evidence(tx: bytes, prevout_scripts, bip360_active=False) -> ChainEv
             publish(element)
         if coinbase:
             continue
+        if prevout is None:
+            raise ValueError('prevout script missing for a non-coinbase input')
         spent = recognize(prevout)
         kind = spent.name
         if kind in ('P2SH', 'P2WSH'):
@@ -576,22 +647,34 @@ _SPEC_SCRIPTS = [('P2PK, uncompressed key (genesis coinbase output script)',
   '52201111111111111111111111111111111111111111111111111111111111111111',
   'EXPOSED_ON_SPEND',
   True),
- ('P2MR before BIP 360 activation',
+ ('Witness v2, 32-byte program where the P2MR consensus rules are not enforced',
   '52201111111111111111111111111111111111111111111111111111111111111111',
-  'EXPOSED_ON_SPEND',
+  'UNDETERMINED',
   False),
  ('Witness version 1, 2-byte program (pay-to-anchor)', '51024e73', 'UNDETERMINED', False),
- ('Witness v2, 16-byte program \u2014 valid per BIP 350, semantics unassigned',
+ ('Witness v2, 16-byte program - valid per BIP 350, semantics unassigned',
   '5210751e76e8199196d454941c45d1b3a323',
   'UNDETERMINED',
   False),
- ('Witness v16, 40-byte program \u2014 valid per BIP 350, semantics unassigned',
+ ('Witness v16, 40-byte program - valid per BIP 350, semantics unassigned',
   '60285fbf4c95ba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1c',
   'UNDETERMINED',
   False)]
 
 _G = bytes.fromhex('79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798')
 _G2 = bytes.fromhex('c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5')
+#: Prefix of the SHA-256 preimages from which fixture keys and Merkle path hashes are derived.
+_FIXTURE_TAG = b'BIP 362 test vector '
+
+
+def _fixture_x(label, first_byte=None):
+    """Derive a valid x-coordinate from a label; first_byte, if given, becomes its first byte."""
+    x = int.from_bytes(hashlib.sha256(_FIXTURE_TAG + label).digest(), 'big') % _P
+    if first_byte is not None:
+        x = (first_byte << 248) | (x & ((1 << 248) - 1))
+    while _lift_x(x) is None:
+        x += 1
+    return x.to_bytes(32, 'big')
 
 
 def _push(data):
@@ -600,6 +683,12 @@ def _push(data):
     if len(data) <= 255:
         return b'\x4c' + bytes([len(data)]) + data
     return b'\x4d' + len(data).to_bytes(2, 'little') + data
+
+
+def _pushdata(width, data):
+    """Push data with the OP_PUSHDATA opcode whose length field is 1, 2 or 4 bytes wide."""
+    opcode = {1: b'\x4c', 2: b'\x4d', 4: b'\x4e'}[width]
+    return opcode + len(data).to_bytes(width, 'little') + data
 
 
 def _p2pkh(key):
@@ -671,7 +760,7 @@ def build_vectors():
     root = leaf_hashes(leaf)[-1]
     scripts = [_fixture('S%02d' % i, desc, bytes.fromhex(raw), expected, active=active)
                for i, (desc, raw, expected, active) in enumerate(_SPEC_SCRIPTS, 1)]
-    document_scripts = scripts[:8] + [scripts[9], *scripts[12:]]
+    document_scripts = scripts[:8] + [scripts[9], *scripts[12:], scripts[10]]
     for row, vector in enumerate(document_scripts, 1):
         vector['bip'] = 'script-%02d' % row
     scripts[9]['expected_p2mr_pre_activation'] = False
@@ -684,7 +773,9 @@ def build_vectors():
         _fixture('H04', 'P2SH-P2WPKH key published by P2WPKH spend', _p2sh(_p2wpkh(k)), rest, keys=(k,)),
         _fixture('H05', 'P2WSH script revealed through P2SH-P2WSH', _p2wsh(multisig), rest,
                  keys=(k, k2), scripts=(_p2wsh(multisig), multisig)),
-        _fixture('H06', 'P2WSH revealed script needs no signature', _p2wsh(no_sig), rest, scripts=(no_sig,), count=None),
+        _fixture('H06', 'P2WSH script, a confirmed spend revealed its witness script, '
+                 'which has no key reference',
+                 _p2wsh(no_sig), unknown, scripts=(no_sig,), count=None),
         _fixture('H07', 'P2WSH 2-of-2 keys published but script hidden', _p2wsh(multisig), spend, keys=(k, k2)),
         _fixture('H08', 'P2PKH script, no confirmed spend, derived condition checked and not met',
                  _p2pkh(k), spend),
@@ -692,31 +783,34 @@ def build_vectors():
                  _p2pkh(k), unknown, complete=False),
         _fixture('H10', 'P2PKH positive count without retrieved spends', _p2pkh(k), rest, count=1, complete=False),
         _fixture('H11', 'P2MR script, no confirmed spend, a confirmed P2TR script-path spend '
-                 'revealed a leaf and path giving its root',
+                 'that the implementation examined revealed a leaf and path giving its root',
                  b'\x52\x20' + root, rest, keys=(_G2,), leaves=(leaf,), active=True),
         _fixture('H12', 'P2MR script, no confirmed spend, a key in one of its leaves is a '
                  'published key, derived condition checked and not met',
                  b'\x52\x20' + root, spend, keys=(k2,), active=True),
-        _fixture('H13', 'P2TR script, no transactions at all', b'\x51\x20' + _G, rest),
-        _fixture('H14', 'P2PKH script, no confirmed spend, its key was revealed in a leaf by a '
-                 'confirmed P2MR spend',
+        _fixture('H13', 'P2TR script, no confirmed spend', b'\x51\x20' + _G, rest),
+        _fixture('H14', 'P2PKH script, no confirmed spend, its key was published in a leaf '
+                 'revealed by a confirmed P2MR spend',
                  _p2pkh(k2), rest, keys=(_G2,), leaves=(leaf,), active=True),
-        _fixture('H15', 'P2WSH script, one or more confirmed spends, balance remains',
+        _fixture('H15', 'P2WSH script, one or more confirmed spends revealing the witness '
+                 'script, balance remains',
                  _p2wsh(multisig), rest, count=1, keys=(k, k2), scripts=(multisig,)),
         _fixture('H16', 'P2MR script, no confirmed spend, derived condition checked and not met',
                  b'\x52\x20' + root, spend, active=True),
         _fixture('H17', 'P2MR script, a confirmed spend revealed a leaf and Merkle path giving its root',
                  b'\x52\x20' + root, rest, keys=(_G2,), leaves=(leaf,), count=None, active=True),
-        _fixture('H18', 'Hash-committed script (e.g. P2SH), aggregate statistics unavailable, history incomplete',
+        _fixture('H18', 'P2SH script, spend count unavailable, history incomplete',
                  _p2sh(multisig), unknown, count=None, complete=False),
         _fixture('H19', 'P2MR script, positive spend count, spends not examined',
-                 b'\x52\x20' + root, unknown, count=1, complete=False),
+                 b'\x52\x20' + root, unknown, count=1, complete=False, active=True),
         _fixture('H20', 'P2PKH script, zero spend count from an address-indexed source, '
                  'its key published in a transaction the implementation examined',
                  _p2pkh(k), rest, keys=(k,), complete=False),
+        _fixture('H21', 'P2WSH script, positive spend count, spends not examined',
+                 _p2wsh(multisig), unknown, count=1, complete=False),
     ]
     history_ids = {1: 'H01', 2: 'H15', 3: 'H09', 4: 'H08', 5: 'H13', 6: 'H16',
-                   9: 'H12', 11: 'H18', 12: 'H19', 13: 'H20'}
+                   9: 'H12', 11: 'H18', 12: 'H19', 13: 'H20', 14: 'H06', 15: 'H21'}
     history_by_id = {vector['id']: vector for vector in history}
     for row, vector_id in history_ids.items():
         history_by_id[vector_id]['bip'] = 'history-%02d' % row
@@ -752,12 +846,12 @@ def build_vectors():
     edge('Non-direct witness program push', b'\x00\x4c\x14' + b'\x11' * 20, unknown)
     edge('Trailing witness byte', _p2wpkh(k) + b'\x00', unknown)
     for target in (_p2pkh(k), _p2wpkh(k), _p2sh(multisig), _p2wsh(multisig), b'\x52\x20' + root):
-        count_level = unknown if target == b'\x52\x20' + root else rest
+        count_level = rest if target in (_p2pkh(k), _p2wpkh(k)) else unknown
         edge('Positive own-spend count with partial evidence', target, count_level,
              count=1, complete=False, active=True)
         edge('Zero count insufficient with partial evidence', target, unknown, complete=False, active=True)
-        edge('Unknown count sufficient with complete evidence', target, spend, count=None, active=True)
-    edge('Pre-activation P2MR positive count with complete evidence', b'\x52\x20' + root, spend, count=1)
+        edge('Complete history, no spend count given', target, spend, count=None, active=True)
+    edge('Pre-activation P2MR positive count with complete evidence', b'\x52\x20' + root, unknown, count=1)
     edge('P2SH direct revealed script', _p2sh(multisig), rest, keys=(k, k2), scripts=(multisig,))
     edge('P2SH nested P2WSH commitment', _p2sh(_p2wsh(multisig)), rest, keys=(k, k2), scripts=(multisig,))
     edge('Leaf bytes alone do not open P2SH', _p2sh(leaf.script), spend, keys=(_G2,), leaves=(leaf,))
@@ -766,8 +860,8 @@ def build_vectors():
     edge('Leaf bytes alone do not open P2WSH', _p2wsh(leaf.script), spend, keys=(_G2,), leaves=(leaf,))
     edge('Partial key evidence establishes exposure', _p2pkh(k), rest, keys=(k,), complete=False)
     edge('Partial script evidence establishes exposure', _p2wsh(multisig), rest, scripts=(multisig,), complete=False)
-    edge('Revealed leaf opens P2MR before activation', b'\x52\x20' + root, rest,
-         leaves=(leaf,), count=0)
+    edge('Revealed leaf does not classify a P2MR-form output before activation',
+         b'\x52\x20' + root, unknown, leaves=(leaf,), count=0)
     edge('Revealed P2MR leaf publishes its x-only key', _p2pkh(k2), rest, leaves=(leaf,), active=True)
     edge('Revealed 2-of-2 witness script publishes its keys', _p2pkh(k), rest, scripts=(multisig,))
     key_script = bytes.fromhex('02000075' + '61' * 28 + '51')
@@ -777,6 +871,431 @@ def build_vectors():
     edge('P2PK key pushed by OP_PUSHDATA4', b'\x4e\x21\x00\x00\x00' + k + b'\xac', rest)
     edge('Multisig key pushed by OP_PUSHDATA4', b'\x51\x4e\x21\x00\x00\x00' + k + b'\x51\xae', rest)
     edge('Multisig sixteen keys', b'\x51' + _push(k) * 16 + b'\x60\xae', rest)
+    edge('Multisig 16-of-16, largest key count the P2MS template matches',
+         b'\x60' + _push(k) * 16 + b'\x60\xae', rest)
+    edge('Keyless nested P2SH-P2WSH script with positive count', _p2sh(_p2wsh(no_sig)), unknown,
+         scripts=(no_sig,), count=1)
+    edge('Keyless direct P2SH script with positive count', _p2sh(no_sig), unknown,
+         scripts=(no_sig,), count=1)
+    edge('Keyless P2WSH script with positive count', _p2wsh(no_sig), unknown,
+         scripts=(no_sig,), count=1)
+    edge('P2SH positive count with complete history and no revealed script',
+         _p2sh(multisig), spend, count=1, active=True)
+    edge('SEC-encoded raw witness script has no key reference as a script',
+         _p2wsh(key_script), unknown, scripts=(key_script,))
+    edge('Key push without signature opcode has no key reference',
+         _p2sh(_push(k)), unknown, scripts=(_push(k),))
+    edge('Published key hash before signature opcode in witness script',
+         _p2wsh(_p2pkh(k)), rest, scripts=(_p2pkh(k),), keys=(k,), complete=False)
+    edge('Miniscript-form key-hash check with timelock suffix',
+         _p2wsh(b'\x76\xa9' + _push(hash160(k)) + b'\x88\xad\x51\xb2'), rest,
+         scripts=(b'\x76\xa9' + _push(hash160(k)) + b'\x88\xad\x51\xb2',), keys=(k,), complete=False)
+    edge('Unmatched key hash before signature opcode in witness script',
+         _p2wsh(_p2pkh(k)), unknown, scripts=(_p2pkh(k),), keys=(k2,))
+    for desc, raw, level in (
+            ('Tapscript hashlock with valid-x operand has no signature opcode',
+             b'\xa8' + _push(_G2) + b'\x87', unknown),
+            ('Tapscript bare OP_CHECKSIG leaf commits to no key', b'\xac', unknown),
+            ('Tapscript published x-only key hash before signature opcode',
+             b'\x76\xa9' + _push(hash160(_G2)) + b'\x88\xac', rest),
+            ('Tapscript key push after OP_SUCCESS followed by OP_CHECKSIG',
+             b'\x50' + _push(_G2) + b'\xac', unknown)):
+        item = RevealedLeaf(192, raw)
+        edge(desc, b'\x52\x20' + leaf_hashes(item)[0], level,
+             leaves=(item,), keys=(_G2,), active=True)
+    # Key reference test: push kinds and signature opcodes not covered above.
+    uncompressed = key_encodings(_G)[2]
+    cmsv = b'\x51' + _push(uncompressed) + b'\x51\xaf\x51'
+    edge('Uncompressed key push before OP_CHECKMULTISIGVERIFY in witness script',
+         _p2wsh(cmsv), rest, scripts=(cmsv,), complete=False)
+    edge('Hash of the uncompressed encoding of a published x-coordinate before OP_CHECKSIG',
+         _p2wsh(_p2pkh(uncompressed)), rest, scripts=(_p2pkh(uncompressed),), keys=(_G,),
+         complete=False)
+    decoy = (_push(bad) + _push(_G) + _push(hash160(_G2)) + b'\xac' +
+             _push(k) + b'\xba\x01\xac')
+    edge('Witness script with only non-qualifying pushes before OP_CHECKSIG and no '
+         'qualifying signature opcode after its key push',
+         _p2wsh(decoy), unknown, scripts=(decoy,), keys=(_G2,))
+    decoy_leaf = RevealedLeaf(192, _push(b'\xff' * 32) + _push(k2) + _push(hash160(k2)) +
+                              b'\xac' + _push(_G2) + b'\xae\xaf\x01\xac')
+    edge('Leaf with only non-qualifying pushes before OP_CHECKSIG and no qualifying '
+         'signature opcode after its key push',
+         b'\x52\x20' + leaf_hashes(decoy_leaf)[0], unknown, leaves=(decoy_leaf,), active=True)
+    for desc, raw, level in (
+            ('Tapscript key push before OP_CHECKSIGVERIFY', _push(_G2) + b'\xad\x51', rest),
+            ('Tapscript key push before OP_CHECKSIGADD',
+             b'\x00' + _push(_G2) + b'\xba\x51\x9c', rest),
+            ('Tapscript OP_SUCCESS after the signature opcode',
+             _push(_G2) + b'\xac\x50', unknown)):
+        item = RevealedLeaf(192, raw)
+        edge(desc, b'\x52\x20' + leaf_hashes(item)[0], level, leaves=(item,), active=True)
+    other_version = RevealedLeaf(194, leaf_script)
+    edge('Leaf version other than 0xc0 has no key reference',
+         b'\x52\x20' + leaf_hashes(other_version)[0], unknown,
+         leaves=(other_version,), active=True)
+    # The same bytes qualify as a script and as a leaf; neither opens the other's commitment.
+    dual = _push(k) + _push(_G2) + b'\xac'
+    dual_leaf = RevealedLeaf(192, dual)
+    edge('Revealed leaf does not open P2WSH with the same bytes', _p2wsh(dual), spend,
+         leaves=(dual_leaf,), active=True)
+    edge('Revealed leaf does not open P2SH with the same bytes', _p2sh(dual), spend,
+         leaves=(dual_leaf,), active=True)
+    edge('Revealed leaf does not open P2SH-P2WSH with the same bytes', _p2sh(_p2wsh(dual)), spend,
+         leaves=(dual_leaf,), active=True)
+    edge('Revealed script does not open P2MR with the same bytes',
+         b'\x52\x20' + leaf_hashes(dual_leaf)[0], spend, scripts=(dual,), active=True)
+    # Template boundaries of bare multisig, and structural types under partial history.
+    edge('Multisig m zero with valid key', b'\x00' + _push(k) + b'\x51\xae', rest)
+    edge('Multisig one valid key beside a 33-byte push with an invalid prefix',
+         b'\x51' + _push(k) + _push(b'\x05' + _G) + b'\x52\xae', rest)
+    edge('Multisig with seventeen keys matches no template',
+         b'\x51' + _push(k) * 17 + b'\x01\x11\xae', unknown)
+    edge('P2PK with incomplete history', _push(k) + b'\xac', rest, count=None, complete=False)
+    edge('Bare multisig with incomplete history', b'\x51' + _push(k) + b'\x51\xae', rest,
+         count=None, complete=False)
+    # A key published by one revealed item completes a key-hash reference in another.
+    hybrid = key_encodings(_G)[4]
+    edge('Key published by a revealed leaf completes a key-hash reference in a witness script',
+         _p2wsh(_p2pkh(hybrid)), rest, scripts=(_p2pkh(hybrid),),
+         leaves=(RevealedLeaf(194, _push(_G) + b'\xac'),), active=True)
+    # Two leaves under one root: a key reference in either is enough; path hashes never match.
+    sibling = leaf.path[0]
+    keyed_k0 = leaf_hashes(RevealedLeaf(192, leaf_script))[0]
+    inner = leaf_hashes(RevealedLeaf(192, no_sig, (sibling,)))[1]
+    shared = dict(leaves=(RevealedLeaf(192, no_sig, (sibling, keyed_k0)),
+                          RevealedLeaf(192, leaf_script, (inner,))), active=True)
+    for desc, node, level in (
+            ('Root shared by a leaf without and a leaf with a key reference',
+             leaf_hashes(shared['leaves'][1])[-1], rest),
+            ('Inner Merkle hash reached only through the leaf without a key reference',
+             inner, unknown),
+            ('Leaf hash of the leaf with a key reference, also a path hash of the other leaf',
+             keyed_k0, rest),
+            ('Path hash that is not a Merkle hash of any revealed leaf', sibling, spend)):
+        edge(desc, b'\x52\x20' + node, level, **shared)
+    # The key reference test uses the instructions decoded before an incomplete push.
+    truncated = b'\x50' + _push(k) + b'\x61\xac\x4d\x01'
+    edge('Key reference in the instructions decoded before an incomplete push',
+         _p2wsh(truncated), rest, scripts=(truncated,))
+    branches = b'\x63' + _push(k) + b'\x67\xac\x68'
+    edge('Key push and signature opcode on different branches',
+         _p2wsh(branches), rest, scripts=(branches,))
+    truncated_leaf = RevealedLeaf(192, b'\x4c' + _push(_G2) + b'\x61\xac\x4d\x01')
+    edge('Leaf key pushed by OP_PUSHDATA1, signature opcode before an incomplete push',
+         b'\x52\x20' + leaf_hashes(truncated_leaf)[0], rest, leaves=(truncated_leaf,), active=True)
+    # The OP_SUCCESSx range ends at 254, and pushed data is not an opcode.
+    for desc, raw, level in (
+            ('Tapscript opcode 254 is an OP_SUCCESS', leaf_script + b'\xfe', unknown),
+            ('Tapscript opcode 255 is not an OP_SUCCESS', leaf_script + b'\xff', rest),
+            ('Pushed byte 0x50 is data, not an OP_SUCCESS', b'\x01\x50' + leaf_script, rest)):
+        item = RevealedLeaf(192, raw)
+        edge(desc, b'\x52\x20' + leaf_hashes(item)[0], level, leaves=(item,), active=True)
+    # Templates: which bytes and pushes they accept.
+    off_curve = b'\x00' * 31 + b'\x05'
+    edge('Multisig with a valid hybrid key after a key that is not on the curve',
+         b'\x51' + _push(b'\x02' + off_curve) + _push(hybrid) + b'\x52\xae', rest)
+    edge('Multisig whose only key is not on the curve',
+         b'\x51' + _push(b'\x02' + off_curve) + b'\x51\xae', unknown)
+    edge('Witness v1 program in range that is not an x-coordinate',
+         b'\x51\x20' + off_curve, unknown)
+    edge('Multisig with a 32-byte push', b'\x51' + _push(k) + _push(_G2) + b'\x52\xae', unknown)
+    edge('Multisig with m as a data push', b'\x01\x01' + _push(k) + b'\x51\xae', unknown)
+    edge('Witness v1 program pushed by OP_PUSHDATA1', b'\x51\x4c\x20' + _G, unknown)
+    edge('Witness v2 program pushed by OP_PUSHDATA1', b'\x52\x4c\x20' + _G, unknown, active=True)
+    edge('P2SH form with the hash pushed by OP_PUSHDATA1',
+         b'\xa9\x4c\x14' + b'\x00' * 20 + b'\x87', unknown)
+    edge('P2PKH form with the hash pushed by OP_PUSHDATA1',
+         b'\x76\xa9\x4c\x14' + b'\x00' * 20 + b'\x88\xac', unknown)
+    # A published key alone does not rebuild an unrevealed script, and x-only bytes are not hashed.
+    single = _push(k) + b'\xac'
+    for desc, target in (
+            ('Single-key redeem script is not rebuilt from a published key', _p2sh(single)),
+            ('Single-key witness script is not rebuilt from a published key', _p2wsh(single)),
+            ('Single-key leaf is not rebuilt from a published key',
+             b'\x52\x20' + leaf_hashes(RevealedLeaf(192, _push(_G) + b'\xac'))[0]),
+            ('P2WPKH for the hash of the 32-byte x-coordinate', b'\x00\x14' + hash160(_G)),
+            ('P2PKH for the hash of the 32-byte x-coordinate', _p2pkh(_G))):
+        edge(desc, target, spend, keys=(_G,), active=True)
+    # A 252-byte leaf is the longest whose length takes one CompactSize byte.
+    one_byte = RevealedLeaf(192, leaf_script + b'\x61' * 218)
+    edge('252-byte leaf uses a one-byte CompactSize', b'\x52\x20' + leaf_hashes(one_byte)[0],
+         rest, leaves=(one_byte,), active=True)
+
+    # One vector for several outputs judged on the same evidence, as in H05.
+    def edge_targets(desc, targets, **kwargs):
+        edge(desc, *targets[0], **kwargs)
+        edges[-1]['classifications'] = [{'script_pubkey': s.hex(), 'expected': e}
+                                        for s, e in targets[1:]]
+
+    # Keys that no vector above uses, and the hash and the program of the script vectors.
+    xa, xb, xc, xd = (_fixture_x(label) for label in (b'A', b'B', b'C', b'D'))
+    ka, kb, kc, kd = (b'\x02' + x for x in (xa, xb, xc, xd))
+    h20, h32 = bytes.fromhex('89abcdefabbaabbaabbaabbaabbaabbaabbaabba'), b'\x11' * 32
+    # Key validation. (1, y) and (x, 1) are curve points; p + 1 fits in 32 bytes and is 1 modulo p.
+    p_plus_1 = (_P + 1).to_bytes(32, 'big')
+    y_at_x1 = _lift_x(1).to_bytes(32, 'big')
+    x_at_y1 = bytes.fromhex('1fe1e5ef3fceb5c135ab7741333ce5a6e80d68167653f6b2b24bcbcfaaaff507')
+    edge_targets('Coordinates must be below p: x + p and y + p are not valid encodings',
+                 [(_push(b'\x04' + p_plus_1 + y_at_x1) + b'\xac', unknown),
+                  (_push(b'\x04' + x_at_y1 + p_plus_1) + b'\xac', unknown),
+                  (_push(b'\x04' + x_at_y1 + b'\x00' * 31 + b'\x01') + b'\xac', rest),
+                  (_push(b'\x02' + p_plus_1) + b'\xac', unknown),
+                  (b'\x51\x20' + p_plus_1, unknown)])
+    y_even, y_odd = uncompressed[33:], key_encodings(_G)[3][33:]
+    edge_targets('Prefix bytes: 33 bytes need 0x02 or 0x03, 65 bytes need 0x04, 0x06 or 0x07',
+                 [(_push(key) + b'\xac', unknown) for key in (
+                     b'\x04' + _G, b'\x00' + _G, b'\x01' + _G, b'\x06' + _G, b'\x07' + _G,
+                     b'\x02' + _G + y_even, b'\x03' + _G + y_odd, b'\x05' + _G + y_even,
+                     b'\x00' + _G + y_even, b'\x08' + _G + y_even)])
+    edge_targets('Hybrid encodings: 0x06 needs an even y and 0x07 an odd y, in both directions',
+                 [(_push(prefix + _G + y) + b'\xac', level) for prefix, y, level in (
+                     (b'\x06', y_odd, unknown), (b'\x07', y_even, unknown),
+                     (b'\x06', y_even, rest), (b'\x07', y_odd, rest))])
+    g3 = bytes.fromhex('f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9')
+    e3 = key_encodings(g3)
+    edge_targets('Six-encoding expansion for an x-coordinate whose computed square root '
+                 '(x^3 + 7)^((p + 1) / 4) is odd',
+                 [(script, rest) for script in (
+                     _p2pkh(e3[4]), _p2pkh(e3[5]), _p2wpkh(e3[4]), _p2sh(_p2wpkh(e3[5])),
+                     _p2pkh(e3[2]), _p2pkh(e3[3]), _p2pkh(e3[0]), _p2pkh(e3[1]))], keys=(g3,))
+    edge('published_keys entries of a wrong length are not keys', _p2pkh(e3[0]), spend,
+         keys=(b'\x04' + g3 + b'\x00' + e3[2][33:], g3 + e3[2][33:], e3[0] + b'\x00', g3[:31],
+               b'\x00' + g3 + b'\x00'))
+    # Templates: near misses of each of the eight, and P2MS forms that match.
+    edge_targets('Near misses of the P2PK template',
+                 [(script, unknown) for script in (
+                     _push(_G) + b'\xac',
+                     _push(k) + b'\xac\x61',
+                     _push(k) + b'\xac\xac',
+                     b'\x04\x00\xe1\xf5\x05\xb1\x75' + _push(k) + b'\xac',
+                     _push(k) + b'\xad',
+                     _push(uncompressed) + b'\xad',
+                     b'\x51\xac',
+                     _push(k) + b'\x01\xac')])
+    edge_targets('Near misses of the P2MS template',
+                 [(script, unknown) for script in (
+                     b'\x51' + _push(ka) + _push(kb) + b'\x51\xae',
+                     b'\x51' + _push(_G) + b'\x51\xae',
+                     b'\x51' + _push(ka) + b'\x51\xaf',
+                     b'\x51' + _push(ka) + b'\x51\xae\x61',
+                     b'\x01\x01' + _push(ka) + b'\x51\xae',
+                     b'\x51' + _push(ka) + b'\x01\x01\xae',
+                     b'\x51' + _push(ka) * 17 + b'\x61\xae',
+                     b'\x50' + _push(ka) + b'\x51\xae',
+                     b'\x4f' + _push(ka) + b'\x51\xae',
+                     b'\x52' + _push(ka) + _push(h20) + b'\x52\xae',
+                     b'\x51\x61\x51\xae',
+                     b'\x51' + _push(ka) + b'\x51\x01\xae',
+                     b'\xae')])
+    edge_targets('P2MS forms that match: OP_PUSHDATA1, 65-byte keys, and a valid key that is not '
+                 'the first push',
+                 [(script, rest) for script in (
+                     b'\x51' + _pushdata(1, ka) + b'\x51\xae',
+                     b'\x51' + _push(uncompressed) + b'\x51\xae',
+                     b'\x51' + _push(hybrid) + b'\x51\xae',
+                     b'\x51' + _push(bad) + _push(ka) + b'\x52\xae',
+                     b'\x52' + _pushdata(1, uncompressed) + _pushdata(2, ka) + b'\x52\xae')])
+    edge_targets('Near misses of the P2PKH template 76a914{20}88ac',
+                 [(script, unknown) for script in (
+                     b'\x76\xa9' + _pushdata(1, h20) + b'\x88\xac',
+                     b'\x76\xa9' + _pushdata(2, h20) + b'\x88\xac',
+                     b'\x76\xa9' + _pushdata(4, h20) + b'\x88\xac',
+                     b'\x76\xa9\x14' + h20 + b'\x88\xac\x61',
+                     b'\x76\xa9\x14' + h20 + b'\x61\x88\xac',
+                     b'\x76\xa9\x14' + h20[:19] + b'\x88\xac',
+                     b'\x77\xa9\x14' + h20 + b'\x88\xac',
+                     b'\x76\xaa\x14' + h20 + b'\x88\xac',
+                     b'\x76\xa9\x13' + h20 + b'\x88\xac',
+                     b'\x76\xa9\x14' + h20 + b'\x87\xac',
+                     b'\x76\xa9\x14' + h20 + b'\x88\xad')])
+    edge_targets('Near misses of the P2SH template a914{20}87',
+                 [(script, unknown) for script in (
+                     b'\xa9' + _pushdata(1, h20) + b'\x87',
+                     b'\xa9' + _pushdata(2, h20) + b'\x87',
+                     b'\xa9' + _pushdata(4, h20) + b'\x87',
+                     b'\xa9\x14' + h20 + b'\x87\x61',
+                     b'\xa9\x14' + h20 + b'\x61\x87',
+                     b'\xa9\x14' + h20[:19] + b'\x87',
+                     b'\xaa\x14' + h20 + b'\x87',
+                     b'\xa9\x13' + h20 + b'\x87',
+                     b'\xa9\x14' + h20 + b'\x88')])
+    edge_targets('Near misses of the P2WPKH and P2WSH templates',
+                 [(script, unknown) for script in (
+                     b'\x00' + _pushdata(2, h20),
+                     b'\x00' + _pushdata(4, h20),
+                     b'\x50\x14' + h20,
+                     b'\x51\x14' + h20,
+                     b'\x60\x14' + h20,
+                     b'\x00' + _pushdata(1, h32),
+                     b'\x00' + _pushdata(2, h32),
+                     b'\x00' + _pushdata(4, h32),
+                     b'\x00\x20' + h32 + b'\x00',
+                     b'\x50\x20' + h32,
+                     b'\x00\x21' + h32 + b'\x00',
+                     b'\x00\x1f' + h32[:31])])
+    edge_targets('Near misses of the P2TR template 5120{32}, including wrong program lengths',
+                 [(script, unknown) for script in (
+                     b'\x51' + _pushdata(1, _G),
+                     b'\x51' + _pushdata(2, _G),
+                     b'\x51' + _pushdata(4, _G),
+                     b'\x51\x20' + _G + b'\x00',
+                     b'\x51\x21' + k,
+                     b'\x51\x1f' + _G[:31],
+                     b'\x50\x20' + _G,
+                     b'\x53\x20' + _G)])
+    edge_targets('Near misses of the P2MR template 5220{32}, with the P2MR consensus rules enforced',
+                 [(script, unknown) for script in (
+                     b'\x52' + _pushdata(1, h32),
+                     b'\x52' + _pushdata(2, h32),
+                     b'\x52' + _pushdata(4, h32),
+                     b'\x52\x20' + h32 + b'\x00',
+                     b'\x52\x10' + h32[:16],
+                     b'\x52\x21' + h32 + b'\x00',
+                     b'\x53\x20' + h32,
+                     b'\x60\x20' + h32)], active=True)
+    # Key reference test: qualifying pushes, and keys published only by another revealed item.
+    ea = key_encodings(xa)
+    sec_leaf = RevealedLeaf(192, _push(ea[2]) + b'\xac')
+    edge_targets('A 65-byte SEC key push in a leaf is published but is not a qualifying push of the leaf',
+                 [(b'\x52\x20' + leaf_hashes(sec_leaf)[0], unknown), (_p2pkh(ea[2]), rest)],
+                 leaves=(sec_leaf,), active=True)
+    pushdata_scripts = (_pushdata(1, ka) + b'\xac', _pushdata(2, kb) + b'\xac',
+                        _pushdata(4, kc) + b'\xad')
+    pushdata_leaves = tuple(RevealedLeaf(192, raw) for raw in (
+        _pushdata(1, xa) + b'\xac', _pushdata(2, xb) + b'\xad', _pushdata(4, xc) + b'\xba'))
+    edge_targets('Keys pushed by OP_PUSHDATA1/2/4 are qualifying pushes, in scripts and in leaves',
+                 [(_p2wsh(script), rest) for script in pushdata_scripts] +
+                 [(b'\x52\x20' + leaf_hashes(item)[0], rest) for item in pushdata_leaves],
+                 scripts=pushdata_scripts, leaves=pushdata_leaves, active=True)
+    key_hash_scripts = tuple(_p2pkh(encoding) for encoding in ea)
+    edge_targets('A key-hash push qualifies for each of the six encodings in E',
+                 [(_p2wsh(script), rest) for script in key_hash_scripts],
+                 keys=(xa,), scripts=key_hash_scripts)
+    push_only = _push(ka) + b'\x75\x51'
+    edge_targets('A key-hash push refers to a key that is published only by another revealed script',
+                 [(_p2wsh(_p2pkh(ka)), rest), (_p2wsh(push_only), unknown), (_p2pkh(ka), rest)],
+                 scripts=(push_only, _p2pkh(ka)))
+    push_only_leaf = RevealedLeaf(192, _push(xa) + b'\x75\x51')
+    hash_only_leaf = RevealedLeaf(192, _p2pkh(xa))
+    edge_targets('A key-hash push in a leaf refers to an x-only key that is published only by '
+                 'another revealed leaf',
+                 [(b'\x52\x20' + leaf_hashes(hash_only_leaf)[0], rest),
+                  (b'\x52\x20' + leaf_hashes(push_only_leaf)[0], unknown)],
+                 leaves=(push_only_leaf, hash_only_leaf), active=True)
+    hash_first = _push(hash160(ka)) + b'\x78\xa9\x88\xac'
+    edge('A key-hash push qualifies wherever it stands: <hash> OP_OVER OP_HASH160 '
+         'OP_EQUALVERIFY OP_CHECKSIG',
+         _p2wsh(hash_first), rest, keys=(ka,), scripts=(hash_first,))
+    # Leaves <x> OP_CHECKSIG <opcode>, with opcodes around the ends of each OP_SUCCESSx range.
+    leaf_script_a = _push(xa) + b'\xac'
+    for desc, cases in (
+            ('OP_SUCCESSx list: 80 and its neighbours 79 and 81',
+             ((79, rest), (80, unknown), (81, rest))),
+            ('OP_SUCCESSx list: 98 and its neighbours 97 and 99',
+             ((97, rest), (98, unknown), (99, rest))),
+            ('OP_SUCCESSx list: range 126-129 and its neighbours',
+             ((125, rest), (126, unknown), (127, unknown), (128, unknown), (129, unknown),
+              (130, rest))),
+            ('OP_SUCCESSx list: range 131-134 and its neighbours',
+             ((130, rest), (131, unknown), (132, unknown), (133, unknown), (134, unknown),
+              (135, rest))),
+            ('OP_SUCCESSx list: 137-138 and their neighbours',
+             ((136, rest), (137, unknown), (138, unknown), (139, rest))),
+            ('OP_SUCCESSx list: 141-142 and their neighbours',
+             ((140, rest), (141, unknown), (142, unknown), (143, rest))),
+            ('OP_SUCCESSx list: range 149-153 and its neighbours',
+             ((148, rest), (149, unknown), (150, unknown), (151, unknown), (152, unknown),
+              (153, unknown), (154, rest))),
+            ('OP_SUCCESSx list: range 187-254 and its neighbours',
+             ((186, rest), (187, unknown), (188, unknown), (220, unknown), (253, unknown),
+              (254, unknown), (255, rest))),
+            ('Opcodes outside the OP_SUCCESSx list do not disqualify an otherwise qualifying leaf',
+             ((101, rest), (102, rest), (106, rest), (171, rest), (176, rest), (179, rest),
+              (185, rest)))):
+        opcode_leaves = tuple(RevealedLeaf(192, leaf_script_a + bytes([op])) for op, _ in cases)
+        edge_targets(desc, [(b'\x52\x20' + leaf_hashes(item)[0], level)
+                            for item, (_, level) in zip(opcode_leaves, cases)],
+                     leaves=opcode_leaves, active=True)
+    # Relations that do not exist for the output type of the target; the last targets are controls.
+    multisig_ab = b'\x52' + _push(ka) + _push(kb) + b'\x52\xae'
+    edge_targets('20-byte hash relations are per output type',
+                 [(_p2sh(ka), spend), (_p2pkh(_p2wpkh(ka)), spend), (_p2wpkh(_p2wpkh(ka)), spend),
+                  (_p2pkh(multisig_ab), spend), (_p2wpkh(multisig_ab), spend),
+                  (_p2pkh(_p2wsh(multisig_ab)), spend),
+                  (_p2sh(multisig_ab), rest), (_p2pkh(ka), rest)],
+                 keys=(ka, kb), scripts=(multisig_ab,))
+    keyed = RevealedLeaf(192, leaf_script_a, (hashlib.sha256(_FIXTURE_TAG + b's1').digest(),))
+    keyless = RevealedLeaf(192, no_sig)
+    edge_targets('32-byte commitments are per output type: scripts do not open P2MR, leaves do '
+                 'not open P2WSH',
+                 [(b'\x00\x20' + leaf_hashes(keyed)[0], spend),
+                  (b'\x00\x20' + leaf_hashes(keyed)[1], spend),
+                  (b'\x00\x20' + leaf_hashes(keyless)[0], spend),
+                  (b'\x52\x20' + hashlib.sha256(multisig_ab).digest(), spend),
+                  (b'\x52\x20' + hashlib.sha256(no_sig).digest(), spend),
+                  (b'\x52\x20' + leaf_hashes(keyed)[1], rest), (_p2wsh(no_sig), unknown)],
+                 scripts=(multisig_ab, no_sig), leaves=(keyed, keyless), active=True)
+    p2pk_a = _push(ka) + b'\xac'
+    edge_targets('Only the P2SH-P2WPKH redeem script is rebuilt from a published key, not '
+                 '<key> OP_CHECKSIG or the P2PKH script',
+                 [(_p2wsh(p2pk_a), spend), (_p2sh(p2pk_a), spend), (_p2sh(_p2wsh(p2pk_a)), spend),
+                  (_p2sh(_p2pkh(ka)), spend), (_p2wsh(_p2pkh(ka)), spend),
+                  (_p2wsh(b'\x51' + _push(ka) + b'\x51\xae'), spend), (_p2sh(_p2wpkh(ka)), rest)],
+                 keys=(ka,))
+    # Own-spend counts, and how evidence entries are read.
+    edge('P2PKH with an own-spend count of 2 and incomplete history',
+         b'\x76\xa9\x14' + h20 + b'\x88\xac', rest, count=2, complete=False)
+    edge('P2WSH with a positive spend count, complete history and no revealed script',
+         b'\x00\x20' + h32, spend, count=1)
+    edge('P2MR with a positive spend count, complete history and no revealed leaf',
+         b'\x52\x20' + h32, spend, count=1, active=True)
+    edge('An invalid published_keys entry does not discard the valid entries next to it',
+         _p2pkh(ka), rest, keys=(bad, ka), complete=False)
+    key_leaf = RevealedLeaf(192, ka)
+    edge_targets('A revealed leaf script that is itself a SEC key publishes that key',
+                 [(_p2pkh(ka), rest), (b'\x52\x20' + leaf_hashes(key_leaf)[0], unknown)],
+                 leaves=(key_leaf,), active=True)
+    # Readings of the text that no vector above rules out.
+    edge_targets('A revealed P2SH-P2WPKH redeem script whose key is not published',
+                 [(_p2sh(_p2wpkh(ka)), unknown), (_p2wpkh(ka), spend)], scripts=(_p2wpkh(ka),))
+    edge_targets('A revealed P2SH-P2WSH redeem script whose witness script is not revealed',
+                 [(_p2sh(_p2wsh(p2pk_a)), unknown), (_p2wsh(p2pk_a), spend)],
+                 scripts=(_p2wsh(p2pk_a),))
+    key_scripts = tuple(_push(encoding) + b'\xac' for encoding in key_encodings(xa))
+    edge_targets('Each of the six SEC encodings of a key is a qualifying push',
+                 [(_p2wsh(script), rest) for script in key_scripts], scripts=key_scripts)
+    edge_targets('A script that is only OP_CHECKSIG has no key reference, although its spend '
+                 'publishes the key',
+                 [(_p2wsh(b'\xac'), unknown), (_p2sh(b'\xac'), unknown), (_p2pkh(ka), rest)],
+                 scripts=(b'\xac',), keys=(ka,))
+    edge_targets('A positive own-spend count with complete history and no published key',
+                 [(_p2pkh(ka), rest), (_p2wpkh(kb), rest)], count=1)
+    leaf_with, leaf_without = RevealedLeaf(192, leaf_script_a), RevealedLeaf(192, no_sig)
+    same_root = (RevealedLeaf(192, leaf_with.script, leaf_hashes(leaf_without)),
+                 RevealedLeaf(192, leaf_without.script, leaf_hashes(leaf_with)))
+    edge_targets('One match with a key reference is enough when a match without one is listed after it',
+                 [(b'\x52\x20' + leaf_hashes(same_root[0])[1], rest),
+                  (_p2sh(_p2wsh(p2pk_a)), rest)],
+                 scripts=(p2pk_a, _p2wsh(p2pk_a)), leaves=same_root, active=True)
+    cut_length = (_push(ka) + b'\x4d\xac', _push(ka) + b'\x4e\xac\xac\xac', p2pk_a + b'\x4c')
+    edge_targets('Decoding stops at a push whose length bytes are incomplete, even if the bytes left '
+                 'are signature opcodes',
+                 [(_p2wsh(script), level) for script, level in zip(cut_length,
+                                                                   (unknown, unknown, rest))],
+                 scripts=cut_length)
+    edge_targets('Multisig with an empty data push in place of OP_0 for m',
+                 [(empty + _push(ka) + b'\x51\xae', unknown)
+                  for empty in (b'\x4c\x00', b'\x4d\x00\x00')])
+    delay = b'\x01\x05\xb2\x75\xac'  # <5> OP_CHECKSEQUENCEVERIFY OP_DROP OP_CHECKSIG
+    delayed, delayed_leaf = _push(ka) + delay, RevealedLeaf(192, _push(xa) + delay)
+    edge_targets('Another push may stand between the key push and the signature opcode',
+                 [(_p2wsh(delayed), rest), (b'\x52\x20' + leaf_hashes(delayed_leaf)[0], rest)],
+                 scripts=(delayed,), leaves=(delayed_leaf,), active=True)
+    hash_lock = b'\xa8' + _push(xb) + b'\x88' + p2pk_a
+    edge_targets('A 32-byte push in a revealed script is not a published key, even if it is an '
+                 'x-coordinate',
+                 [(_p2pkh(kb), spend), (_p2wpkh(b'\x03' + xb), spend), (_p2wsh(hash_lock), rest)],
+                 scripts=(hash_lock,))
     extraction = []
 
     def extraction_case(label, desc, prevout, script_sig, witness, keys=(), revealed=(), leaves=(),
@@ -838,7 +1357,7 @@ def build_vectors():
     extraction_case('E-m', 'P2MR-form script path reveals leaf before activation',
                     b'\x52\x20' + root, b'', (leaf_script, b'\xc1' + b''.join(leaf.path)),
                     keys=(_G2,), leaves=(leaf,),
-                    targets=((_p2wpkh(k2), rest), (b'\x52\x20' + root, rest)))
+                    targets=((_p2wpkh(k2), rest), (b'\x52\x20' + root, unknown)))
     extraction_case('E-n', 'Unknown leaf version still reveals scripts and SEC keys', tr, b'',
                     (_push(k2) + _push(_G2) + b'\xac', b'\xc2' + _G), keys=(_G, _G2),
                     leaves=(RevealedLeaf(194, _push(k2) + _push(_G2) + b'\xac'),),
@@ -882,7 +1401,7 @@ def build_vectors():
     extraction_case('E-w', 'Pre-BIP16 P2SH-form spend reveals the matching OP_1 item',
                     _p2sh(b'\x01'), _push(p2pk) + b'\x75\x51', (),
                     revealed=(b'\x01',), complete=True,
-                    targets=((_p2wpkh(k), spend), (_p2wsh(p2pk), spend), (_p2wsh(b'\x01'), rest)))
+                    targets=((_p2wpkh(k), spend), (_p2wsh(p2pk), spend), (_p2wsh(b'\x01'), unknown)))
     extraction_case('E-w-wsh', 'Pre-BIP16 P2SH-form spend reveals nested witness script',
                     _p2sh(_p2wsh(p2pk)), _push(k2) + _push(_p2wsh(p2pk)),
                     (k2, p2pk), keys=(_G, _G2), revealed=(_p2wsh(p2pk), p2pk),
@@ -890,7 +1409,7 @@ def build_vectors():
                     targets=((_p2wpkh(k), rest), (_p2wsh(p2pk), rest), (_p2wpkh(k2), rest)))
     extraction_case('E-x-wpkh', 'Plain P2WPKH witness x-coordinate is not published',
                     _p2wpkh(k), b'', (_G,), complete=True,
-                    targets=((_p2wpkh(k), spend),))
+                    targets=((_p2pkh(k), spend),))
     extraction_case('E-x-wsh', 'Plain P2WSH witness x-coordinate is not published',
                     _p2wsh(no_sig), b'', (_G, no_sig), revealed=(no_sig,), complete=True,
                     targets=((_p2wpkh(k), spend),))
@@ -910,12 +1429,13 @@ def build_vectors():
     targets = extraction[-1]['classifications']
     targets[len(deep.path)].update(bip='history-07', description=history_by_id['H17']['description'])
     targets[-1].update(bip='history-10', description=history_by_id['H14']['description'])
-    long_leaf = RevealedLeaf(192, b'\x61' * 252 + b'\x51')
-    long_root = bytes.fromhex('81b9997148ec31ee086c9ab98247787b46490839ca993367c18414b061703a94')
+    long_leaf = RevealedLeaf(192, leaf_script + b'\x61' * 219)
+    # A literal, so that the vector does not depend on this file's own CompactSize code.
+    long_root = bytes.fromhex('3bd74efb39ac37e1ff10e567f54f0d50775a154944be1426fa460751769a0126')
     long_p2mr = b'\x52\x20' + long_root
     extraction_case('E-z', '253-byte leaf uses CompactSize fd fd 00',
                     long_p2mr, b'',
-                    (long_leaf.script, b'\xc1'), leaves=(long_leaf,), active=True,
+                    (long_leaf.script, b'\xc1'), keys=(_G2,), leaves=(long_leaf,), active=True,
                     targets=((long_p2mr, rest),))
     nop_leaf = RevealedLeaf(192, _push(_G2) + b'\x61\xac')
     extraction_case('E-aa', 'Tapscript key push separated from CHECKSIG by OP_NOP',
@@ -932,22 +1452,253 @@ def build_vectors():
     extraction_case('E-ad', 'P2SH selects the matching push before a dropped push',
                     _p2sh(b'\x51'), bytes.fromhex('0151015275'), (),
                     revealed=(b'\x51',), complete=True,
-                    targets=((_p2wsh(b'\x51'), rest), (_p2wsh(b'\x52'), spend)))
+                    targets=((_p2wsh(b'\x51'), unknown), (_p2wsh(b'\x52'), spend)))
     extraction_case('E-ae', 'Nested P2WSH requires the last witness item to match',
                     _p2sh(_p2wsh(no_sig)), _push(_p2wsh(no_sig)), (no_sig, p2pk),
                     revealed=(_p2wsh(no_sig),), complete=True,
                     targets=((_p2wsh(no_sig), spend), (_p2wsh(p2pk), spend), (_p2wpkh(k), spend)))
-    return {'schema_version': 1, '_license': 'CC0-1.0',
+    max_path = (b'\x11' * 32,) * 128
+    for kind, prev, prefix, internal in (
+            ('mr', long_p2mr, b'\xc1', ()),
+            ('tr', tr, control, (_G,))):
+        block = prefix + b''.join(max_path)
+        deepest = RevealedLeaf(192, leaf_script, max_path)
+        extraction_case('E-' + kind + '-128', 'Control block at maximum Merkle depth 128',
+                        prev, b'', (leaf_script, block), keys=internal + (_G2,),
+                        leaves=(deepest,), active=True,
+                        targets=((_p2pkh(k2), rest),
+                                 (b'\x52\x20' + leaf_hashes(deepest)[-1], rest)))
+        extraction_case('E-' + kind + '-129', 'Control block exceeding maximum Merkle depth 128',
+                        prev, b'', (leaf_script, block + max_path[0]),
+                        targets=((_p2pkh(k2), unknown),))
+    v50_leaf = RevealedLeaf(0x50, leaf_script)
+    v50_dest = b'\x52\x20' + leaf_hashes(v50_leaf)[0]
+    extraction_case('E-mr-51', 'P2MR leaf version 0x50 (control byte 0x51) with annex',
+                    v50_dest, b'', (leaf_script, b'\x51', b'\x50annex'), keys=(_G2,),
+                    leaves=(v50_leaf,), active=True, complete=True,
+                    targets=((v50_dest, unknown),))
+    extraction_case('E-mr-50', 'Two witness items ending in 0x50 annex marker reveal nothing',
+                    v50_dest, b'', (leaf_script, b'\x50'), active=True, complete=True,
+                    targets=((v50_dest, spend),))
+    k3 = b'\x02' + g3
+    u1, u2, u3 = (key_encodings(x)[2] for x in (_G, _G2, g3))
+    legacy_tx = _serialize_tx([(False, _push(b'sig') + _push(u1), ()), (False, b'', (b'sig', u2))],
+                              (_push(u3) + b'\xac',))
+    extraction.append({'id': 'E-af',
+                       'description': 'P2PKH spend, P2WPKH witness and P2PK output publish '
+                                      'uncompressed keys',
+                       'tx': legacy_tx.hex(),
+                       'prevout_scripts': [_p2pkh(u1).hex(), _p2wpkh(u2).hex()],
+                       'bip360_active': False,
+                       'expected_evidence': _evidence_json((_G, _G2, g3), count=None, complete=False),
+                       'classifications': [{'script_pubkey': _p2wpkh(k).hex(), 'expected': rest},
+                                           {'script_pubkey': _p2pkh(k2).hex(), 'expected': rest},
+                                           {'script_pubkey': _p2pkh(k3).hex(), 'expected': rest}]})
+    extraction_case('E-ag', 'P2SH-P2WPKH spend reveals the 22-byte redeem script and publishes the key',
+                    _p2sh(_p2wpkh(k3)), _push(_p2wpkh(k3)), (b'sig', k3), keys=(g3,),
+                    revealed=(_p2wpkh(k3),),
+                    targets=((_p2sh(_p2wpkh(k3)), rest), (_p2pkh(k3), rest)))
+    hash_check = RevealedLeaf(192, _p2pkh(_G2))
+    extraction_case('E-ah', 'P2TR spend whose internal key is not a valid key reveals its leaf '
+                    'and publishes a witness item before the leaf script',
+                    tr, b'', (_G2, hash_check.script, b'\xc1' + b'\xff' * 32),
+                    keys=(_G2,), leaves=(hash_check,), active=True,
+                    targets=((b'\x52\x20' + leaf_hashes(hash_check)[0], rest),
+                             (_p2pkh(k2), rest)))
+    items = ((_p2sh(b''), b'\x00', ()), (_p2sh(b'\x81'), b'\x4f', ()),
+             (_p2sh(b'\x10'), b'\x60', ()), (_p2sh(b'\x01'), b'\x01\x51', ()),
+             (_p2wsh(b'\x51'), b'', (b'\x51', b'\x52')))
+    extraction.append({'id': 'E-ai',
+                       'description': 'P2SH items from OP_0, OP_1NEGATE and OP_16; a push and a '
+                                      'last witness item that match nothing',
+                       'tx': _serialize_tx([(False, sig, wit) for _, sig, wit in items], ()).hex(),
+                       'prevout_scripts': [prev.hex() for prev, _, _ in items],
+                       'bip360_active': False,
+                       'expected_evidence': _evidence_json((), (b'', b'\x81', b'\x10'),
+                                                           count=None, complete=False),
+                       'classifications': [{'script_pubkey': s.hex(), 'expected': e} for s, e in (
+                           (_p2sh(b''), unknown), (_p2sh(b'\x81'), unknown),
+                           (_p2sh(b'\x10'), unknown), (_p2sh(b'\x51'), spend),
+                           (_p2wsh(b'\x51'), spend), (_p2wsh(b'\x52'), spend))],
+                       'classification_complete': True})
+    items = ((b'\x51\x20' + g3, (leaf_script, b'\x50' + _G)),
+             (long_p2mr, (_G2, leaf_script, b'\xc1\x01')),
+             (b'\x51', (_push(k),)))
+    extraction.append({'id': 'E-aj',
+                       'description': 'A two-item witness ending in a 0x50 item, a control block '
+                                      'of invalid length and a push inside a witness item reveal '
+                                      'and publish nothing',
+                       'tx': _serialize_tx([(False, b'', wit) for _, wit in items], ()).hex(),
+                       'prevout_scripts': [prev.hex() for prev, _ in items],
+                       'bip360_active': True,
+                       'expected_evidence': _evidence_json(count=None, complete=False, active=True),
+                       'classifications': [{'script_pubkey': s.hex(), 'expected': e} for s, e in (
+                           (v50_dest, spend), (_p2pkh(k), spend), (_p2pkh(k2), spend))],
+                       'classification_complete': True})
+
+    # extraction_case for several inputs, each given as (prevout, scriptSig, witness).
+    def multi_input_case(label, desc, inputs, **kwargs):
+        extraction_case(label, desc, *inputs[0], **kwargs)
+        tx = _serialize_tx([(False, script_sig, witness) for _, script_sig, witness in inputs],
+                           kwargs.get('outputs', ()))
+        extraction[-1].update(tx=tx.hex(), prevout_scripts=[prev.hex() for prev, _, _ in inputs])
+
+    # Script decoding in output scripts and in the scriptSig of P2SH spends. The signature
+    # placeholders have the sizes of an ECDSA and of a Schnorr signature.
+    ecdsa_sig, schnorr_sig = b'\x30' + b'\x00' * 70, b'\x01' * 64
+    extraction_case('E-ak', 'Every opcode 0x4f..0xff is one byte and decoding continues: a key '
+                    'pushed after all of them in an output script is published',
+                    b'\x51', b'', (), outputs=(bytes(range(0x4f, 0x100)) + _push(ka),),
+                    keys=(xa,), targets=((_p2pkh(ka), rest),))
+    extraction_case('E-al', 'Incomplete pushes in output scripts: nothing after the opcode is a '
+                    'push, pushes before it are kept',
+                    b'\x51', b'', (), keys=(xb,), complete=True,
+                    outputs=(b'\x22' + ka, _push(kb) + b'\x4c\xff\x00', b'\x4c\xff' + _push(kc)),
+                    targets=((_p2pkh(ka), spend), (_p2pkh(kb), rest), (_p2pkh(kc), spend)))
+    redeem75 = b'\x02\x90\x00\xb2\x75' + _push(ka) + b'\xad' + _push(kb) + b'\xac'
+    extraction_case('E-am', 'P2SH redeem script of 75 bytes pushed by opcode 0x4b, the largest direct push',
+                    _p2sh(redeem75), _push(ecdsa_sig) * 2 + b'\x4b' + redeem75, (),
+                    keys=(xa, xb), revealed=(redeem75,),
+                    targets=((_p2sh(redeem75), rest), (_p2pkh(kb), rest)))
+    two_of_three = tuple(b'\x52' + _push(a) + _push(b) + _push(c) + b'\x53\xae'
+                         for a, b, c in ((ka, kb, kc), (kb, kc, ka), (kc, ka, kb)))
+    multi_input_case('E-an', 'P2SH redeem scripts pushed by OP_PUSHDATA1, OP_PUSHDATA2 and '
+                     'OP_PUSHDATA4 (three inputs)',
+                     [(_p2sh(script), b'\x00' + _push(ecdsa_sig) * 2 + _pushdata(width, script), ())
+                      for width, script in zip((1, 2, 4), two_of_three)],
+                     keys=(xa, xb, xc), revealed=two_of_three,
+                     targets=tuple((_p2sh(script), rest) for script in two_of_three))
+    extraction_case('E-ao', 'A zero-length OP_PUSHDATA1 push at the very end of a scriptSig is a '
+                    'complete push',
+                    _p2sh(b''), b'\x51\x4c\x00', (), revealed=(b'',), complete=True,
+                    targets=((_p2sh(b''), unknown), (_p2wsh(b''), unknown)))
+    multi_input_case('E-ap', 'Opcodes that push no item for the P2SH rule: 0x50, 0x61; OP_0 pushes '
+                     'the empty byte string, not a single zero byte; opcode bytes are not items',
+                     [(_p2sh(b'\x00'), b'\x50', ()), (_p2sh(b'\x11'), b'\x61', ()),
+                      (_p2sh(b'\x00'), b'\x00', ()), (_p2sh(b'\x4f'), b'\x4f', ()),
+                      (_p2sh(b'\x60'), b'\x60', ())], complete=True,
+                     targets=((_p2sh(b'\x00'), spend), (_p2sh(b'\x11'), spend),
+                              (_p2sh(b'\x4f'), spend), (_p2sh(b'\x60'), spend)))
+    # Positions of x-only keys, leaf versions, and inputs that follow one that reveals nothing.
+    extraction_case('E-aq', 'Only a P2TR output publishes its witness program as an x-only key',
+                    b'\x51', b'', (), complete=True,
+                    outputs=(b'\x52\x20' + xa, b'\x00\x20' + xb, b'\x53\x20' + xc,
+                             b'\x6a' + _push(xd)),
+                    targets=tuple((_p2wpkh(key), spend) for key in (ka, kb, kc, kd)))
+    x_out, x_int, x_sec, x_leaf, x_item = (_fixture_x(label) for label in (
+        b'out', b'int', b'sec item', b'leaf key', b'x1'))
+    tr_out, checksig_script = b'\x51\x20' + x_out, _push(x_leaf) + b'\xac'
+    leaf_c0 = RevealedLeaf(192, checksig_script)
+    extraction_case('E-ar', 'P2TR script path whose internal key differs from the output key; '
+                    'x-only and SEC items before the leaf',
+                    tr_out, b'',
+                    (x_item, b'sig', b'\x02' + x_sec, checksig_script, b'\xc0' + x_int),
+                    keys=(x_item, x_sec, x_leaf, x_int), leaves=(leaf_c0,),
+                    targets=((_p2wpkh(b'\x02' + x_int), rest), (_p2wpkh(b'\x02' + x_item), rest),
+                             (_p2wpkh(b'\x02' + x_sec), rest), (_p2wpkh(b'\x02' + x_leaf), rest)))
+    x_script, x_annex = _fixture_x(b'32-byte leaf'), _fixture_x(b'annex', first_byte=0x50)
+    extraction_case('E-as', 'A 32-byte leaf script and a 32-byte annex are not x-only positions',
+                    tr_out, b'', (x_script, b'\xc0' + x_int, x_annex), keys=(x_int,),
+                    leaves=(RevealedLeaf(192, x_script),), complete=True,
+                    targets=((_p2wpkh(b'\x02' + x_script), spend),
+                             (_p2wpkh(b'\x02' + x_annex), spend), (_p2wpkh(b'\x02' + x_int), rest)))
+    leaf_50 = RevealedLeaf(0x50, checksig_script)
+    extraction_case('E-at', 'P2TR leaf version 0x50 with an annex: only the last item is set aside',
+                    tr_out, b'', (checksig_script, b'\x50' + x_int, b'\x50annex'),
+                    keys=(x_int, x_leaf), leaves=(leaf_50,), active=True, complete=True,
+                    targets=((_p2wpkh(b'\x02' + x_leaf), rest), (_p2wpkh(b'\x02' + x_int), rest),
+                             (b'\x52\x20' + leaf_hashes(leaf_50)[0], unknown)))
+    verify_script = _push(x_sec) + b'\xad\x51'
+    leaf_00, leaf_fe = RevealedLeaf(0x00, checksig_script), RevealedLeaf(0xfe, verify_script)
+    multi_input_case('E-au', 'Leaf versions 0x00 and 0xfe are revealed like any other (P2MR '
+                     'control bytes 01 and ff)',
+                     [(b'\x52\x20' + leaf_hashes(leaf_00)[0], b'', (checksig_script, b'\x01')),
+                      (b'\x52\x20' + leaf_hashes(leaf_fe)[0], b'', (verify_script, b'\xff'))],
+                     keys=(x_leaf, x_sec), leaves=(leaf_00, leaf_fe), active=True, complete=True,
+                     targets=((b'\x52\x20' + leaf_hashes(leaf_00)[0], unknown),
+                              (b'\x52\x20' + leaf_hashes(leaf_fe)[0], unknown),
+                              (_p2wpkh(b'\x02' + x_leaf), rest), (_p2wpkh(b'\x02' + x_sec), rest)))
+    extraction_case('E-av', 'A 1-byte control block reveals nothing in a P2TR spend',
+                    tr_out, b'', (checksig_script, b'\xc1'), active=True, complete=True,
+                    targets=((_p2wpkh(b'\x02' + x_leaf), spend),
+                             (b'\x52\x20' + leaf_hashes(leaf_c0)[0], spend)))
+    x_last = _fixture_x(b'z')
+    k_last = b'\x02' + x_last
+    last_input = (_p2wpkh(k_last), b'', (ecdsa_sig, k_last))
+    multi_input_case('E-aw', 'A P2TR key-path input does not end the examination of later inputs '
+                     '(two inputs)',
+                     [(tr_out, b'', (schnorr_sig,)), last_input],
+                     keys=(x_last,), targets=((_p2pkh(k_last), rest),))
+    path129 = b''.join(hashlib.sha256(_FIXTURE_TAG + b'path %d' % i).digest() for i in range(129))
+    multi_input_case('E-ax', 'Inputs whose control block is rejected do not end the examination of '
+                     'later inputs (four inputs)',
+                     [(tr_out, b'', (checksig_script, b'\xc0' + x_int + b'\x00')),
+                      (b'\x52\x20' + h32, b'', (checksig_script, b'\xc0')),
+                      (tr_out, b'', (checksig_script, b'\xc0' + x_int + path129)), last_input],
+                     keys=(x_last,),
+                     targets=((_p2pkh(k_last), rest), (_p2wpkh(b'\x02' + x_leaf), unknown)))
+    # P2SH spends that reveal a redeem script, and spends without any witness item.
+    extraction_case('E-ay', 'P2SH-wrapped pay-to-public-key-hash: the redeem script is revealed, '
+                    'the key is published, the key is not a revealed script',
+                    _p2sh(_p2pkh(ka)), _push(ecdsa_sig) + _push(ka) + _push(_p2pkh(ka)), (),
+                    keys=(xa,), revealed=(_p2pkh(ka),), complete=True,
+                    targets=((_p2sh(_p2pkh(ka)), rest), (_p2pkh(ka), rest), (_p2sh(ka), spend),
+                             (_p2wsh(ka), spend)))
+    extraction_case('E-az', 'P2SH spend whose scriptSig has an incomplete push after the redeem script',
+                    _p2sh(p2pk_a), _push(p2pk_a) + b'\x4c\xff\x00', (),
+                    keys=(xa,), revealed=(p2pk_a,), targets=((_p2sh(p2pk_a), rest),))
+    multi_input_case('E-no-witness', 'Spends without any witness item reveal nothing: P2WSH, P2TR and '
+                     '5220{32} (three inputs)',
+                     [(_p2wsh(p2pk_a), b'', ()), (tr_out, b'', ()), (b'\x52\x20' + h32, b'', ())],
+                     active=True, complete=True,
+                     targets=((_p2wsh(p2pk_a), spend), (b'\x52\x20' + h32, spend)))
+    uncompressed_a = key_encodings(xa)[2]
+    extraction_case('E-coinbase-output', 'A P2PK output of a coinbase transaction publishes its key',
+                    None, b'\x04\xff\xff\x00\x1d\x01\x04', (), keys=(xa,), coinbase=True,
+                    outputs=(_push(uncompressed_a) + b'\xac',),
+                    targets=((_p2pkh(uncompressed_a), rest), (_p2wpkh(ka), rest)))
+    odd_leaf = RevealedLeaf(2, b'\x51', (xa,))
+    extraction_case('E-control-block-key', 'A P2MR control block that is as a whole a compressed key '
+                    'publishes that key; its leaf version is 0x02',
+                    b'\x52\x20' + h32, b'', (b'\x51', b'\x03' + xa), keys=(xa,), leaves=(odd_leaf,),
+                    active=True, targets=((_p2pkh(b'\x03' + xa), rest),
+                                          (b'\x52\x20' + leaf_hashes(odd_leaf)[1], unknown)))
+    leaf_a = RevealedLeaf(192, _push(xa) + b'\xac')
+    wrapped = (b'\x51\x20' + xb, b'\x52\x20' + leaf_hashes(leaf_a)[0])
+    multi_input_case('E-wrapped-program', 'P2SH-wrapped 5120{32} and 5220{32} programs reveal their '
+                     'redeem script but no leaf (two inputs)',
+                     [(_p2sh(wrapped[0]), _push(wrapped[0]), (leaf_a.script, b'\xc0' + xc)),
+                      (_p2sh(wrapped[1]), _push(wrapped[1]), (leaf_a.script, b'\xc1'))],
+                     revealed=wrapped, active=True, complete=True,
+                     targets=((_p2sh(wrapped[0]), unknown), (_p2sh(wrapped[1]), unknown),
+                              (wrapped[1], spend), (_p2pkh(ka), spend), (_p2pkh(b'\x02' + xc), spend)))
+    preimage = hashlib.sha256(_FIXTURE_TAG + b'preimage').digest()
+    extraction_case('E-script-hash-push', 'A 32-byte push in a witness script is not published, even '
+                    'if it is an x-coordinate',
+                    _p2wsh(hash_lock), b'', (ecdsa_sig, preimage, hash_lock), keys=(xa,),
+                    revealed=(hash_lock,), complete=True,
+                    targets=((_p2wsh(hash_lock), rest), (_p2pkh(kb), spend),
+                             (_p2wpkh(b'\x03' + xb), spend)))
+    extraction_case('E-lone-pushdata', 'A scriptSig that is only OP_PUSHDATA1 lacks the length byte and '
+                    'pushes no item, not an empty one',
+                    _p2sh(b''), b'\x4c', (), complete=True, targets=((_p2sh(b''), spend),))
+    return {'schema_version': 1, 'release': RELEASE, '_license': 'CC0-1.0',
             'script_vectors': scripts, 'history_vectors': history,
             'classification_vectors': edges, 'extraction_vectors': extraction,
+            'evidence_notes': [
+                'published_keys may hold keys in any of the four encodings; entries that are not valid keys are ignored. Keys that revealed_scripts and revealed_leaves publish under the rules of BIP 362 count even when published_keys omits them; a revealed script or leaf script that is as a whole a SEC encoding publishes that key, because it is itself a scriptSig push or a witness item.',
+                'own_spend_count counts confirmed spends of outputs with the vector\'s script_pubkey; null means that no count is given. complete states that history is complete. The count affects P2PKH and P2WPKH outputs only; for these, complete with a null count means that there is no such spend. Additional classification targets are judged with the same count and the same complete flag.',
+                'bip360_active states whether the P2MR consensus rules are enforced at the evaluated block.',
+                'expected_p2mr_pre_activation and appendix_a_actions are not requirements of BIP 362: the first is a diagnostic of the reference implementation, the second repeats the informative Appendix A.'],
             'extraction_notes': [
-                'Extraction vectors are transaction-shaped parser fixtures, not valid confirmed transactions: signatures are not valid and Taproot output keys do not commit to their control blocks.',
-                'The truncated-push vector tests defensive parsing beyond the specification.'],
+                'Extraction vectors are transaction-shaped parser fixtures, not valid confirmed transactions: signatures are not valid, and Taproot and P2MR outputs need not commit to the leaves that spend them.',
+                'expected_evidence lists each published key once, as its 32-byte x-coordinate, and one revealed leaf per input that reveals one. Keys are not taken from prevout_scripts: the transactions that created those outputs published them.',
+                'Classification targets are evaluated on the extracted evidence alone, with a null own_spend_count and with complete false unless classification_complete is true.'],
             'appendix_a_actions': {
                 'EXPOSED_AT_REST': 'MIGRATE',
                 'EXPOSED_ON_SPEND': 'SWEEP_WHEN_SPENDING',
                 'NOT_EXPOSED': 'NONE',
-                'UNDETERMINED': 'MIGRATE',
+                'UNDETERMINED': 'VERIFY',
             }}
 
 
@@ -963,11 +1714,13 @@ def _document_rows(text):
     rows = {'script-%02d' % i: {'description': desc, 'script_pubkey': ''.join(raw.split()),
                                'expected': level}
             for i, (desc, raw, level) in enumerate(scripts, 1)}
-    _, header, table = section.partition('\n| Condition | Required level |\n')
+    _, header, table = section.partition('\n| # | Condition | Required level |\n')
     if not header:
         raise ValueError('missing BIP 362 history vector table')
     for i, line in enumerate(table.split('\n\n', 1)[0].splitlines()[1:], 1):
-        _, desc, level, _ = line.split('|')
+        _, number, desc, level, _ = line.split('|')
+        if int(number) != i:
+            raise ValueError('BIP 362 history rows are not numbered in order')
         rows['history-%02d' % i] = {'description': desc.strip(), 'expected': level.strip().strip('`')}
     return rows
 
@@ -1011,10 +1764,6 @@ def _run():
                                 extracted.revealed_leaves, count=extracted.own_spend_count,
                                 complete=extracted.complete, active=extracted.bip360_active)
         check(actual == expected, vector['id'] + ': extracted evidence differs')
-        if vector['id'] == 'E-z':
-            expected_root = bytes.fromhex(vector['prevout_scripts'][0])[2:]
-            check(leaf_hashes(extracted.revealed_leaves[0]) == (expected_root,),
-                  'E-z: 253-byte leaf root differs')
         if vector.get('classification_complete', False):
             extracted = replace(extracted, complete=True)
         for target in vector['classifications']:
@@ -1022,8 +1771,8 @@ def _run():
                   vector['id'] + ': classification differs')
             if 'bip' in target:
                 document_vectors.append(target)
-    expected_document_vectors = ['history-%02d' % row for row in range(1, 14)]
-    expected_document_vectors += ['script-%02d' % row for row in range(1, 12)]
+    expected_document_vectors = ['history-%02d' % row for row in range(1, 16)]
+    expected_document_vectors += ['script-%02d' % row for row in range(1, 13)]
     check(sorted(vector['bip'] for vector in document_vectors) == expected_document_vectors,
           'BIP 362 vector coverage differs')
     document_path = Path(__file__).with_name('bip-0362.md')
@@ -1062,6 +1811,12 @@ def _run():
     root = hashlib.sha256(tag + tag + min(branch, b'\x22' * 32) +
                           max(branch, b'\x22' * 32)).digest()
     check(leaf_hashes(leaf) == (leaf_digest, branch, root), 'independent Merkle calculation')
+    try:
+        RevealedLeaf(192, b'\x51', (b'\x11' * 32,) * 129)
+    except ValueError:
+        check(True, 'reject RevealedLeaf depth > 128')
+    else:
+        check(False, 'accepted RevealedLeaf depth > 128')
     tx = _serialize_tx([(False, b'', ())], (b'\x51',))
     for broken in (tx[:-1], tx + b'\x00', tx[:4] + b'\x00\x02' + tx[4:]):
         try:
@@ -1082,10 +1837,10 @@ def _run():
     backend = 'hashlib' if HAVE_HASHLIB_RIPEMD160 else 'pure Python'
     print('Vectors: %d script, %d history, %d classification, %d extraction' % tuple(counts))
     if document_available:
-        print('BIP 362 v0.8.1 document vectors: %d of %d match bip-0362.md' %
+        print('BIP 362 document vectors: %d of %d match bip-0362.md' %
               (len(document_vectors), len(expected_document_vectors)))
     else:
-        print('BIP 362 v0.8.1 document vectors: %d of %d IDs checked, comparison skipped '
+        print('BIP 362 document vectors: %d of %d IDs checked, comparison skipped '
               '(bip-0362.md absent)' % (len(document_vectors), len(expected_document_vectors)))
     print('Checks: %d passed; RIPEMD-160: %s' % (checks, backend))
     return 0
